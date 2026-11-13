@@ -112,6 +112,45 @@ fn all_default_strip_params() -> impl Iterator<Item = &'static str> {
         .chain(default_wp_internals_params().iter().copied())
 }
 
+/// Server-script extensions: a URL whose last path segment ends with one of
+/// these is a front controller (see [`is_front_controller`]).
+const FRONT_CONTROLLER_EXTENSIONS: &[&str] = &[
+    "php", "php3", "php4", "php5", "php7", "phtml", "asp", "aspx", "jsp", "jspx", "cfm", "cgi", "pl", "do",
+    "action",
+];
+
+/// Does the query name the page? True on a front controller: the site root
+/// (`/`, empty path) or a server script (`index.php`, `spip.php`,
+/// `default.aspx`...), where the path names the program and the query names
+/// the page (`/?controller=attachment&id_attachment=39`,
+/// `/spip.php?article1017&id_mot=3`, `/index.php?option=com_content&id=12`).
+///
+/// The unknown-param collapse ([`DEFAULT_UNKNOWN_THRESHOLD`]) assumes the
+/// path names the page and extra params are noise. On a front controller that
+/// rewrote a link to another page: PrestaShop attachment PDFs became the
+/// homepage and credited it with their links, every SPIP article became
+/// `/spip.php`. So a front controller keeps its unknown params (tracking,
+/// search, sort, auth-return and UUID-valued params are still stripped): the
+/// URL keeps its own identity, and [`should_drop_url`] then keeps it out of
+/// the frontier at the same threshold, as before. Nothing new is fetched (no
+/// crawl of every calendar day or facet combination on `/`); a link to it
+/// simply resolves to no page of the crawl. Crawling such URLs as pages is a
+/// separate decision (index status, chunk gate, `url_compare_key` all treat a
+/// query URL as a variant of its path today).
+pub fn is_front_controller(url: &Url) -> bool {
+    let path = url.path();
+    if path.is_empty() || path == "/" {
+        return true;
+    }
+    let last = path.rsplit('/').next().unwrap_or("");
+    match last.rsplit_once('.') {
+        Some((stem, ext)) if !stem.is_empty() => {
+            FRONT_CONTROLLER_EXTENSIONS.iter().any(|e| e.eq_ignore_ascii_case(ext))
+        }
+        _ => false,
+    }
+}
+
 /// Default for the "strip all unknowns when count >= N" heuristic.
 /// Set aggressively low (2). If a real site uses custom param names as
 /// legitimate content filters, surface those via a team's
@@ -400,7 +439,9 @@ impl UrlNormalizer {
     /// 1. Strip configured tracking params (blocklist)
     /// 2. Strip params with UUID-like values (heuristic)
     /// 3. If N+ unknown params remain (N = filter.threshold), strip all
-    ///    non-allowlisted params
+    ///    non-allowlisted params, except on a front controller, where the
+    ///    query names the page and is kept ([`is_front_controller`]; the URL
+    ///    is then dropped from the frontier by [`should_drop_url`])
     fn build_clean_query(&self, parsed: &Url) -> String {
         let query = match parsed.query() {
             Some(q) if !q.is_empty() => q,
@@ -438,7 +479,7 @@ impl UrlNormalizer {
 
         // Pass 2: count unknown params — if at/over threshold, strip them all
         let unknown_count = params.iter().filter(|(_, _, known)| !known).count();
-        if unknown_count >= self.filter.threshold() {
+        if unknown_count >= self.filter.threshold() && !is_front_controller(parsed) {
             params.retain(|(_, _, known)| *known);
         }
 
@@ -604,11 +645,11 @@ pub fn normalize_url_in_place_with(url: &mut Url, filter: &Arc<ResolvedFilter>) 
     // non-canonical URL than to lose it entirely.
 }
 
-/// Belt-and-suspenders check: returns true if the URL still has unknown-param
-/// count at/over the default threshold after normalization. Should
-/// never fire because the normalizer already strips them; keeping it explicit
-/// means that if the allowlist ever drifts, we drop the URL rather than
-/// silently re-adding noise back to the queue.
+/// Returns true if the URL still has unknown-param count at/over the
+/// threshold after normalization. On a page path it never fires (the
+/// normalizer strips them); on a front controller it does: the normalizer keeps
+/// the query that names another page ([`is_front_controller`]), and the URL is
+/// kept out of the frontier rather than fetched or merged into its base.
 pub fn should_drop_url(url: &Url) -> bool {
     should_drop_url_with(url, &active_filter())
 }
@@ -734,6 +775,71 @@ mod tests {
             normalizer.normalize("https://example.com/app?foo=1&bar=2&baz=3"),
             "https://example.com/app"
         );
+    }
+
+    #[test]
+    fn test_front_controller_query_names_the_page() {
+        let mut normalizer = UrlNormalizer::new();
+        // PrestaShop attachment on the root: never the homepage.
+        assert_eq!(
+            normalizer.normalize("https://www.docashop.com/?controller=attachment&id_attachment=39"),
+            "https://www.docashop.com/?controller=attachment&id_attachment=39"
+        );
+        assert_eq!(
+            normalizer.normalize("https://www.batteryset.com/index.php?id_attachment=7&controller=attachment"),
+            "https://www.batteryset.com/index.php?controller=attachment&id_attachment=7"
+        );
+        // SPIP article: its own page, not /spip.php.
+        assert_eq!(
+            normalizer.normalize("https://www.inegalites.fr/spip.php?article1017&id_mot=3"),
+            "https://www.inegalites.fr/spip.php?article1017&id_mot=3"
+        );
+        // Tracking, search and UUID params are still stripped on a front controller.
+        assert_eq!(normalizer.normalize("https://example.com/?utm_source=x&utm_medium=y"), "https://example.com/");
+        assert_eq!(normalizer.normalize("https://example.com/?s=shoes"), "https://example.com/");
+        assert_eq!(
+            normalizer.normalize("https://example.com/index.php?route=product&utm_source=x&id=12"),
+            "https://example.com/index.php?id=12&route=product"
+        );
+        // A page path still collapses its unknown params.
+        assert_eq!(normalizer.normalize("https://example.com/shop?a=1&b=2"), "https://example.com/shop");
+        assert_eq!(normalizer.normalize("https://example.com/notes.txt?a=1&b=2"), "https://example.com/notes.txt");
+        // Idempotent.
+        let once = normalizer.normalize("https://example.com/?b=2&a=1");
+        assert_eq!(normalizer.normalize(&once), once);
+    }
+
+    #[test]
+    fn test_front_controller_detection() {
+        let fc = |u: &str| is_front_controller(&Url::parse(u).unwrap());
+        assert!(fc("https://example.com"));
+        assert!(fc("https://example.com/"));
+        assert!(fc("https://example.com/index.php"));
+        assert!(fc("https://example.com/shop/Default.ASPX"));
+        assert!(fc("https://example.com/spip.php"));
+        assert!(!fc("https://example.com/shop"));
+        assert!(!fc("https://example.com/shop/"));
+        assert!(!fc("https://example.com/guide.html"));
+        assert!(!fc("https://example.com/.php"));
+        assert!(!fc("https://example.com/com.univ.utils.LectureFichiergw"));
+    }
+
+    #[test]
+    fn test_front_controller_query_is_kept_then_dropped_from_the_frontier() {
+        let filter = default_filter();
+        let mut normalizer = UrlNormalizer::new();
+        let drop = |u: &str| should_drop_url_with(&Url::parse(u).unwrap(), &filter);
+        // Kept identity, out of the frontier: never fetched, never the homepage.
+        let attachment = normalizer.normalize("https://example.com/?id_attachment=39&controller=attachment");
+        assert!(drop(&attachment));
+        assert!(drop(&normalizer.normalize("https://example.com/spip.php?article1017&id_mot=3")));
+        // One unknown param, tracking only, or a page path: fetched as before.
+        assert!(!drop(&normalizer.normalize("https://example.com/?ref=x")));
+        assert!(!drop(&normalizer.normalize("https://example.com/?utm_source=x&utm_medium=y")));
+        assert!(!drop(&normalizer.normalize("https://example.com/page?foo=1&bar=2")));
+        // A team threshold applies here too.
+        let lenient = Arc::new(URLFilterConfig { unknown_param_threshold: Some(3), ..Default::default() }.resolve());
+        assert!(!should_drop_url_with(&Url::parse(&attachment).unwrap(), &lenient));
     }
 
     #[test]
