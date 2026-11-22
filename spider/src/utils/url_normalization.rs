@@ -25,9 +25,10 @@ use url::Url;
 /// Attribution tracking that never changes page content.
 pub fn default_tracking_analytics_params() -> &'static [&'static str] {
     &[
-        // Google Analytics / Ads
-        "utm_source", "utm_medium", "utm_campaign", "utm_term", "utm_content",
-        "gclid", "gclsrc", "dclid", "gbraid", "wbraid",
+        // Google Analytics / Ads (every utm_* key: default_tracking_prefixes)
+        "gclid", "gclsrc", "dclid", "gbraid", "wbraid", "gad_source", "gad_campaignid",
+        // Google Search result click IDs (Merchant Center / organic shopping)
+        "srsltid",
         // Facebook / Meta
         "fbclid", "fb_action_ids", "fb_action_types", "fb_source", "fb_ref",
         // Microsoft / Bing
@@ -42,6 +43,14 @@ pub fn default_tracking_analytics_params() -> &'static [&'static str] {
         // Referral / session IDs (never change page content)
         "ref", "ref_src", "referer", "referrer",
     ]
+}
+
+/// Key prefixes whose every param is tracking: `utm_` covers the five
+/// classic keys and the ones campaign tools add (`utm_id`, `utm_tactic`,
+/// `utm_source_platform`...). Part of the defaults: off with `use_defaults:
+/// false`, and a team's keep list still wins.
+pub fn default_tracking_prefixes() -> &'static [&'static str] {
+    &["utm_"]
 }
 
 /// Search-query params. Result pages are ephemeral and non-canonical.
@@ -201,6 +210,8 @@ pub struct URLFilterConfig {
 pub struct ResolvedFilter {
     /// Lowercased param names the normalizer strips outright.
     strip: HashSet<String>,
+    /// Key prefixes stripped the same way (`default_tracking_prefixes`).
+    strip_prefixes: &'static [&'static str],
     /// Lowercased param names the normalizer always preserves (overrides both
     /// strip and the unknown-count threshold).
     keep: HashSet<String>,
@@ -214,7 +225,9 @@ pub struct ResolvedFilter {
 impl ResolvedFilter {
     fn is_stripped(&self, key_lower: &str) -> bool {
         // keep wins over strip — lets a team preserve a specific default param.
-        !self.is_kept(key_lower) && self.strip.contains(key_lower)
+        !self.is_kept(key_lower)
+            && (self.strip.contains(key_lower)
+                || self.strip_prefixes.iter().any(|prefix| key_lower.starts_with(prefix)))
     }
 
     fn is_kept(&self, key_lower: &str) -> bool {
@@ -236,8 +249,9 @@ impl URLFilterConfig {
     /// Build the hot-path [`ResolvedFilter`] from this config + code defaults.
     pub fn resolve(&self) -> ResolvedFilter {
         let mut strip: HashSet<String> = HashSet::new();
+        let use_defaults = self.use_defaults.unwrap_or(true);
 
-        if self.use_defaults.unwrap_or(true) {
+        if use_defaults {
             for name in all_default_strip_params() {
                 strip.insert(name.to_string());
             }
@@ -271,6 +285,7 @@ impl URLFilterConfig {
 
         ResolvedFilter {
             strip,
+            strip_prefixes: if use_defaults { default_tracking_prefixes() } else { &[] },
             keep,
             sfm_prefix: true,
             threshold,
@@ -882,6 +897,45 @@ mod tests {
             normalizer.normalize("https://example.com/vente?_sfm_prix=0+1000000&foo=1&bar=2&baz=3"),
             "https://example.com/vente?_sfm_prix=0%201000000"
         );
+    }
+
+    #[test]
+    fn test_strips_ads_and_utm_prefix_tracking() {
+        let mut normalizer = UrlNormalizer::new();
+        // A lone unknown param survives the unknown-count threshold, so these
+        // tracking keys must be stripped by name or by prefix.
+        for query in [
+            "gad_source=1",
+            "gad_campaignid=123",
+            "srsltid=AfmBOo",
+            "utm_id=42",
+            "utm_tactic=x",
+            "UTM_Source_Platform=y",
+        ] {
+            assert_eq!(
+                normalizer.normalize(&format!("https://example.com/page?{query}")),
+                "https://example.com/page",
+                "{query}"
+            );
+        }
+        // Content params next to them stay.
+        assert_eq!(
+            normalizer.normalize("https://example.com/blog?page=2&utm_id=42&gad_source=1"),
+            "https://example.com/blog?page=2"
+        );
+    }
+
+    #[test]
+    fn test_utm_prefix_follows_defaults_and_keep() {
+        let no_defaults = URLFilterConfig { use_defaults: Some(false), ..Default::default() }.resolve();
+        assert!(!no_defaults.is_stripped("utm_id"));
+        let kept = URLFilterConfig {
+            custom_keep_params: Some(vec!["utm_id".to_string()]),
+            ..Default::default()
+        }
+        .resolve();
+        assert!(!kept.is_stripped("utm_id"));
+        assert!(kept.is_stripped("utm_tactic"));
     }
 
     #[test]
