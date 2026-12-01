@@ -660,17 +660,32 @@ pub fn normalize_url_in_place_with(url: &mut Url, filter: &Arc<ResolvedFilter>) 
     // non-canonical URL than to lose it entirely.
 }
 
-/// Returns true if the URL still has unknown-param count at/over the
-/// threshold after normalization. On a page path it never fires (the
-/// normalizer strips them); on a front controller it does: the normalizer keeps
-/// the query that names another page ([`is_front_controller`]), and the URL is
-/// kept out of the frontier rather than fetched or merged into its base.
+/// Longest URL the frontier takes, in bytes of the serialized URL. 2048 is the
+/// sitemaps protocol limit, and no real page needs more: past it, the URL is
+/// almost always an href holding prose (a paragraph pasted into a link with no
+/// scheme, resolved as a relative path). Such a URL can also not be stored:
+/// the crawler's page rows are keyed by URL in a btree index, which refuses an
+/// entry over 2704 bytes, and one refused row used to block every later write
+/// of the crawl.
+pub const MAX_PAGE_URL_LEN: usize = 2048;
+
+/// A URL the frontier never takes, so it is never fetched and never becomes a
+/// page row:
+/// - longer than [`MAX_PAGE_URL_LEN`];
+/// - or still holding an unknown-param count at/over the threshold after
+///   normalization. On a page path that never fires (the normalizer strips
+///   them); on a front controller it does: the normalizer keeps the query that
+///   names another page ([`is_front_controller`]), and the URL is kept out of
+///   the frontier rather than fetched or merged into its base.
 pub fn should_drop_url(url: &Url) -> bool {
     should_drop_url_with(url, &active_filter())
 }
 
 /// Same as [`should_drop_url`], against a specific resolved filter.
 pub fn should_drop_url_with(url: &Url, filter: &Arc<ResolvedFilter>) -> bool {
+    if url.as_str().len() > MAX_PAGE_URL_LEN {
+        return true;
+    }
     let query = match url.query() {
         Some(q) if !q.is_empty() => q,
         _ => return false,
@@ -855,6 +870,22 @@ mod tests {
         // A team threshold applies here too.
         let lenient = Arc::new(URLFilterConfig { unknown_param_threshold: Some(3), ..Default::default() }.resolve());
         assert!(!should_drop_url_with(&Url::parse(&attachment).unwrap(), &lenient));
+    }
+
+    #[test]
+    fn test_overlong_url_dropped_from_the_frontier() {
+        let filter = default_filter();
+        let drop = |u: &str| should_drop_url_with(&Url::parse(u).unwrap(), &filter);
+        let base = "https://example.com/";
+        let at_limit = format!("{}{}", base, "a".repeat(MAX_PAGE_URL_LEN - base.len()));
+        let over_limit = format!("{}a", at_limit);
+        assert_eq!(at_limit.len(), MAX_PAGE_URL_LEN);
+        assert!(!drop(&at_limit));
+        assert!(drop(&over_limit));
+        // An href holding prose, resolved as a relative path (the Notre Temps case).
+        let prose = Url::parse(base).unwrap().join(&"un nombre de trimestres minimal ".repeat(100)).unwrap();
+        assert!(drop(prose.as_str()));
+        assert!(!drop("https://example.com/retraite/preparer/7-idees-fausses-sur-votre-retraite-24171"));
     }
 
     #[test]
