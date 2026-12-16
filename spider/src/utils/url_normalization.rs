@@ -59,9 +59,19 @@ pub fn default_search_params() -> &'static [&'static str] {
 }
 
 /// Sort / view-state params. Same content, different presentation.
+/// Sort names in the languages we crawl too: a sort param is usually alone on
+/// its URL, so the unknown-param threshold never catches it (moncreno-france.com
+/// had 16,106 `?tri=` fetches, all canonicalised to the URL without it).
 pub fn default_sort_view_params() -> &'static [&'static str] {
     &[
-        "sort", "order", "orderby",
+        "sort", "order", "orderby", "order_by", "sort_by", "sortby",
+        "sort_order", "sortorder",
+        // French, Spanish / Portuguese, German, Italian, Dutch
+        "tri", "trier", "ordre",
+        "orden", "ordenar", "ordem",
+        "sortierung", "sortieren",
+        "ordine", "ordinamento",
+        "sorteren", "sortering",
         "view", "display", "layout",
     ]
 }
@@ -1064,6 +1074,29 @@ mod tests {
         );
         assert_eq!(
             n.normalize("https://example.com/shop?orderby=date"),
+            "https://example.com/shop"
+        );
+    }
+
+    #[test]
+    fn test_sort_names_in_other_languages_stripped() {
+        let mut n = UrlNormalizer::new();
+        // `tri` alone on the URL: the unknown-param threshold (2) never fires
+        assert_eq!(
+            n.normalize("https://example.com/professionnels/ville/lyon?tri=note"),
+            "https://example.com/professionnels/ville/lyon"
+        );
+        // Pagination survives, the sort goes
+        assert_eq!(
+            n.normalize("https://example.com/annuaire?page=3&tri=prix"),
+            "https://example.com/annuaire?page=3"
+        );
+        assert_eq!(
+            n.normalize("https://example.com/tienda?ordenar=precio"),
+            "https://example.com/tienda"
+        );
+        assert_eq!(
+            n.normalize("https://example.com/shop?sort_by=price&sort_order=asc"),
             "https://example.com/shop"
         );
     }
