@@ -53,7 +53,8 @@ pub fn default_tracking_prefixes() -> &'static [&'static str] {
     &["utm_"]
 }
 
-/// Search-query params. Result pages are ephemeral and non-canonical.
+/// Search-query params. Result pages are ephemeral and non-canonical, except
+/// on the routes where the query names the page ([`param_names_page`]).
 pub fn default_search_params() -> &'static [&'static str] {
     &["q", "s", "search", "query"]
 }
@@ -170,6 +171,29 @@ pub fn is_front_controller(url: &Url) -> bool {
     }
 }
 
+/// Fixed platform routes whose page is named by one query param, as
+/// (end of the path, param name): Shopify's automatic brand and product type
+/// collections, `/collections/vendors?q=<brand>` and
+/// `/collections/types?q=<type>`, with or without a locale prefix (`/en-us/...`).
+const PAGE_NAMING_PARAMS: &[(&str, &str)] = &[("/collections/vendors", "q"), ("/collections/types", "q")];
+
+/// Does this query param name the page on this path ([`PAGE_NAMING_PARAMS`])?
+///
+/// The one exception to the strip list: such a param is kept, whatever the
+/// filter says. Without it the URL is another page, a 404 on Shopify, and every
+/// link to a brand read as broken (ker-sun.co.uk: about 15,000 links). Keeping
+/// `q` on every path instead would crawl each search of a site.
+///
+/// Its value is lowercased by the normalizer: Shopify serves `?q=Ker%20Sun` and
+/// `?q=ker%20sun` as one page, whose canonical is the lowercase form.
+///
+/// `path` is the URL's path and `name` the param's name, both in any case.
+pub fn param_names_page(path: &str, name: &str) -> bool {
+    PAGE_NAMING_PARAMS
+        .iter()
+        .any(|(route, param)| name.eq_ignore_ascii_case(param) && path.trim_end_matches('/').to_ascii_lowercase().ends_with(route))
+}
+
 /// Default for the "strip all unknowns when count >= N" heuristic.
 /// Set aggressively low (2). If a real site uses custom param names as
 /// legitimate content filters, surface those via a team's
@@ -233,15 +257,17 @@ pub struct ResolvedFilter {
 }
 
 impl ResolvedFilter {
-    fn is_stripped(&self, key_lower: &str) -> bool {
+    /// Is this param dropped from a URL on this path?
+    fn is_stripped(&self, path: &str, key_lower: &str) -> bool {
         // keep wins over strip — lets a team preserve a specific default param.
-        !self.is_kept(key_lower)
+        !self.is_kept(path, key_lower)
             && (self.strip.contains(key_lower)
                 || self.strip_prefixes.iter().any(|prefix| key_lower.starts_with(prefix)))
     }
 
-    fn is_kept(&self, key_lower: &str) -> bool {
-        if self.keep.contains(key_lower) {
+    /// Is this param always preserved on a URL on this path?
+    fn is_kept(&self, path: &str, key_lower: &str) -> bool {
+        if self.keep.contains(key_lower) || param_names_page(path, key_lower) {
             return true;
         }
         if self.sfm_prefix && key_lower.starts_with("_sfm_") {
@@ -461,7 +487,8 @@ impl UrlNormalizer {
     }
 
     /// Build a clean query string with hybrid filtering:
-    /// 1. Strip configured tracking params (blocklist)
+    /// 1. Strip configured tracking params (blocklist). A param that names the
+    ///    page on its route is kept, its value lowercased ([`param_names_page`])
     /// 2. Strip params with UUID-like values (heuristic)
     /// 3. If N+ unknown params remain (N = filter.threshold), strip all
     ///    non-allowlisted params, except on a front controller, where the
@@ -472,6 +499,8 @@ impl UrlNormalizer {
             Some(q) if !q.is_empty() => q,
             _ => return String::new(),
         };
+
+        let path = parsed.path();
 
         // Pass 1: strip tracking params and UUID-valued params, normalize encoding
         let mut params: Vec<(String, String, bool)> = query.split('&')
@@ -487,17 +516,24 @@ impl UrlNormalizer {
                 let key_lower = decoded_key.to_lowercase();
                 // Strip params the filter marks as tracking — but `keep` wins so
                 // a team can preserve a specific default name via custom_keep.
-                if self.filter.is_stripped(&key_lower) {
+                if self.filter.is_stripped(path, &key_lower) {
                     return None;
                 }
-                let decoded_value = decode_query_component(value);
+                let mut decoded_value = decode_query_component(value);
+                if param_names_page(path, &key_lower) {
+                    // An empty name names no page.
+                    if decoded_value.trim().is_empty() {
+                        return None;
+                    }
+                    decoded_value = decoded_value.to_lowercase();
+                }
                 // Strip params with UUID-like values (unless explicitly kept)
-                if !self.filter.is_kept(&key_lower) && is_uuid_like(&decoded_value) {
+                if !self.filter.is_kept(path, &key_lower) && is_uuid_like(&decoded_value) {
                     return None;
                 }
                 let norm_key = encode_query_component(&decoded_key);
                 let norm_value = encode_query_component(&decoded_value);
-                let is_known = self.filter.is_kept(&key_lower);
+                let is_known = self.filter.is_kept(path, &key_lower);
                 Some((norm_key, norm_value, is_known))
             })
             .collect();
@@ -706,7 +742,7 @@ pub fn should_drop_url_with(url: &Url, filter: &Arc<ResolvedFilter>) -> bool {
         .filter(|k| !k.is_empty())
         .filter(|k| {
             let kl = k.to_lowercase();
-            !filter.is_stripped(&kl) && !filter.is_kept(&kl)
+            !filter.is_stripped(url.path(), &kl) && !filter.is_kept(url.path(), &kl)
         })
         .count();
     unknown_count >= filter.threshold()
@@ -969,14 +1005,14 @@ mod tests {
     #[test]
     fn test_utm_prefix_follows_defaults_and_keep() {
         let no_defaults = URLFilterConfig { use_defaults: Some(false), ..Default::default() }.resolve();
-        assert!(!no_defaults.is_stripped("utm_id"));
+        assert!(!no_defaults.is_stripped("/", "utm_id"));
         let kept = URLFilterConfig {
             custom_keep_params: Some(vec!["utm_id".to_string()]),
             ..Default::default()
         }
         .resolve();
-        assert!(!kept.is_stripped("utm_id"));
-        assert!(kept.is_stripped("utm_tactic"));
+        assert!(!kept.is_stripped("/", "utm_id"));
+        assert!(kept.is_stripped("/", "utm_tactic"));
     }
 
     #[test]
@@ -1002,6 +1038,71 @@ mod tests {
         let first = url.clone();
         normalize_url_in_place(&mut url);
         assert_eq!(url, first);
+    }
+
+    #[test]
+    fn test_param_names_page_only_on_its_routes() {
+        for path in ["/collections/vendors", "/collections/vendors/", "/collections/types", "/en-us/collections/vendors", "/Collections/Vendors"] {
+            assert!(param_names_page(path, "q"), "{path}");
+            assert!(!param_names_page(path, "page"), "{path}");
+        }
+        for path in ["", "/", "/search", "/vendors", "/xcollections/vendors", "/collections/vendors-list", "/collections/vendors/acme", "/collections/hats"] {
+            assert!(!param_names_page(path, "q"), "{path}");
+        }
+    }
+
+    #[test]
+    fn test_page_naming_param_is_kept_lowercased() {
+        let mut n = UrlNormalizer::with_defaults();
+        let brand = "https://www.ker-sun.co.uk/collections/vendors?q=ker%20sun";
+        // Every way of writing one brand is one page, Shopify's canonical (`+`) included.
+        for url in [
+            "https://www.ker-sun.co.uk/collections/vendors?q=Ker%20Sun",
+            "https://www.ker-sun.co.uk/collections/vendors?q=ker+sun",
+            "https://www.ker-sun.co.uk/collections/vendors?utm_source=x&q=KER%20SUN&sort_by=price",
+            brand,
+        ] {
+            assert_eq!(n.normalize(url), brand, "{url}");
+        }
+        // Accents: lowercased as text, not byte by byte.
+        assert_eq!(
+            n.normalize("https://www.ker-sun.co.uk/collections/vendors?q=NUV%C3%89ES"),
+            n.normalize("https://www.ker-sun.co.uk/collections/vendors?q=nuv%c3%a9es")
+        );
+        // Another brand is another page; a locale prefix is the same route.
+        assert_ne!(n.normalize("https://www.ker-sun.co.uk/collections/vendors?q=Acme"), brand);
+        assert_eq!(
+            n.normalize("https://www.ker-sun.com/en-us/collections/types?q=Shirts"),
+            "https://www.ker-sun.com/en-us/collections/types?q=shirts"
+        );
+        // An empty name names nothing.
+        for url in ["https://x.fr/collections/vendors?q=", "https://x.fr/collections/vendors?q", "https://x.fr/collections/vendors?q=+"] {
+            assert_eq!(n.normalize(url), "https://x.fr/collections/vendors", "{url}");
+        }
+    }
+
+    #[test]
+    fn test_page_naming_param_survives_unknown_params() {
+        // The unknown ones collapse, the name of the page stays.
+        assert_eq!(
+            UrlNormalizer::with_defaults().normalize("https://x.fr/collections/vendors?foo=1&q=Acme&bar=2"),
+            "https://x.fr/collections/vendors?q=acme"
+        );
+    }
+
+    #[test]
+    fn test_page_naming_param_under_a_custom_filter() {
+        // Defaults off, strictest threshold: `q` is on no list, yet it names the page,
+        // so the URL is kept whole and the frontier takes it.
+        let filter = Arc::new(URLFilterConfig { use_defaults: Some(false), unknown_param_threshold: Some(1), ..Default::default() }.resolve());
+        let brand = "https://x.fr/collections/vendors?q=acme";
+        assert_eq!(normalize_url_string_with(brand, &filter), brand);
+        assert!(!should_drop_url_with(&Url::parse(brand).unwrap(), &filter));
+        // Elsewhere `q` still counts as unknown.
+        assert!(should_drop_url_with(&Url::parse("https://x.fr/hats?q=acme").unwrap(), &filter));
+        // Even a team that strips `q` everywhere keeps the brand pages apart.
+        let strip_q = Arc::new(URLFilterConfig { custom_strip_params: Some(vec!["q".into()]), ..Default::default() }.resolve());
+        assert_eq!(normalize_url_string_with(brand, &strip_q), brand);
     }
 
     #[test]
