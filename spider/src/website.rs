@@ -1503,7 +1503,8 @@ impl Website {
         let client = Client::builder()
             .redirect(policy)
             .referer(self.configuration.referer.is_none())
-            .connect_timeout(Duration::from_secs(10));
+            .connect_timeout(Duration::from_secs(10))
+            .cert_verification(!self.configuration.accept_invalid_certs);
 
         let client = if let Some(local_address) = &self.configuration.local_address {
             client.local_address(*local_address)
