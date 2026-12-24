@@ -394,6 +394,8 @@ pub struct Website {
     /// `None` means "fall back to code defaults" — identical to the pre-config
     /// behavior. Set via `Website::with_url_filter_config`.
     url_filter: Option<Arc<crate::utils::url_normalization::ResolvedFilter>>,
+    /// Addresses the HTTP client never connects to. See `with_blocked_addresses`.
+    blocked_addresses: Option<crate::utils::address_filter::AddressFilter>,
 }
 
 impl Website {
@@ -1374,10 +1376,15 @@ impl Website {
 
     /// Setup redirect policy for reqwest.
     fn setup_redirect_policy(&self) -> Policy {
-        match self.configuration.redirect_policy {
+        let policy = match self.configuration.redirect_policy {
             RedirectPolicy::Loose => Policy::limited(*self.configuration.redirect_limit),
             RedirectPolicy::None => Policy::none(),
             RedirectPolicy::Strict => self.setup_strict_policy(),
+        };
+
+        match self.blocked_addresses {
+            Some(blocked) => crate::utils::address_filter::filtered_policy(policy, blocked),
+            _ => policy,
         }
     }
 
@@ -1505,6 +1512,13 @@ impl Website {
             .referer(self.configuration.referer.is_none())
             .connect_timeout(Duration::from_secs(10))
             .cert_verification(!self.configuration.accept_invalid_certs);
+
+        let client = match self.blocked_addresses {
+            Some(blocked) => client.dns_resolver(Arc::new(
+                crate::utils::address_filter::FilteredResolver(blocked),
+            )),
+            _ => client,
+        };
 
         let client = if let Some(local_address) = &self.configuration.local_address {
             client.local_address(*local_address)
@@ -6654,6 +6668,19 @@ impl Website {
     #[cfg(feature = "wreq")]
     pub fn with_emulation(&mut self, emulation: Option<wreq_util::Emulation>) -> &mut Self {
         self.configuration.with_emulation(emulation);
+        self
+    }
+
+    /// Never connect to the addresses `blocked` answers true for. Checked on
+    /// every name the HTTP client resolves, at connect time, and on every
+    /// redirect to an IP literal. A literal in the URL asked for first is the
+    /// caller's to check. Chrome resolves names itself: give it a proxy that
+    /// applies the same filter. Only the `wreq` client resolves through it.
+    pub fn with_blocked_addresses(
+        &mut self,
+        blocked: Option<crate::utils::address_filter::AddressFilter>,
+    ) -> &mut Self {
+        self.blocked_addresses = blocked;
         self
     }
 

@@ -1,5 +1,7 @@
 /// Absolute path domain handling.
 pub mod abs;
+/// Addresses the HTTP client never connects to.
+pub mod address_filter;
 /// Connect layer for reqwest.
 pub mod connect;
 /// Generic CSS selectors.

@@ -85,6 +85,23 @@ pub fn parse_cookies_with_jar(cookie_str: &str, url: &Url) -> Result<Vec<CookieP
     Ok(Default::default())
 }
 
+/// Chrome never sends loopback and link-local addresses (169.254/16) to a proxy
+/// unless its bypass list takes that rule back.
+const PROXY_EVERYTHING: &str = "<-loopback>";
+
+/// WebRTC sends UDP straight to the address a page gives it, past any proxy.
+/// The switch lost its `force-` prefix along the way: one name per Chrome age.
+const NO_UDP_AROUND_THE_PROXY: [&str; 2] = [
+    "--webrtc-ip-handling-policy=disable_non_proxied_udp",
+    "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
+];
+
+/// A proxy on this machine, by address: it is there to see every request, the
+/// ones to loopback and link-local addresses included.
+fn is_local_proxy(addr: &str) -> bool {
+    addr.starts_with("http://127.0.0.1:")
+}
+
 /// get chrome configuration
 #[cfg(not(feature = "chrome_headed"))]
 pub fn get_browser_config(
@@ -130,6 +147,10 @@ pub fn get_browser_config(
                 .collect::<Vec<String>>();
 
             if !base_proxies.is_empty() {
+                if base_proxies.iter().any(|p| is_local_proxy(p)) {
+                    chrome_args.push(string_concat!("--proxy-bypass-list=", PROXY_EVERYTHING));
+                    chrome_args.extend(NO_UDP_AROUND_THE_PROXY.map(String::from));
+                }
                 chrome_args.push(string_concat!(r#"--proxy-server="#, base_proxies.join(";")));
             }
 
@@ -447,6 +468,10 @@ pub async fn launch_browser(
                             create_content.proxy_bypass_list =
                                     // https://source.chromium.org/chromium/chromium/src/+/main:net/proxy_resolution/proxy_bypass_rules.cc
                                     Some("<-loopback>;localhost;[::1]".into());
+                        }
+
+                        if is_local_proxy(proxie) {
+                            create_content.proxy_bypass_list = Some(PROXY_EVERYTHING.into());
                         }
 
                         create_content.proxy_server = Some(proxie.into());
