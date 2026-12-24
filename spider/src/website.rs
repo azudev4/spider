@@ -14,6 +14,8 @@ use crate::features::disk::DatabaseHandler;
 use crate::packages::robotparser::parser::RobotFileParser;
 use crate::page::{AntiBotTech, Page, PageLinkBuildSettings};
 use crate::utils::abs::{convert_abs_url, parse_absolute_url};
+#[cfg(not(feature = "decentralized"))]
+use crate::utils::fetch_pacer::FetchPacer;
 use crate::utils::interner::ListBucket;
 use crate::utils::{
     crawl_duration_expired, emit_log, emit_log_shutdown, get_path_from_url, get_semaphore,
@@ -34,7 +36,7 @@ use tokio::{
     task::JoinSet,
     time::Interval,
 };
-use tokio_stream::StreamExt;
+use tokio_stream::{Stream, StreamExt};
 use url::Url;
 
 #[cfg(feature = "cache_request")]
@@ -1965,7 +1967,7 @@ impl Website {
 
     /// Setup shared concurrent configs.
     ///
-    /// Returns the interval and the runtime-mutable delay handle. The handle is
+    /// Returns the interval and the pacer that spaces the fetches. The delay it reads is
     /// initialized from `configuration.delay` here so that any updates made before
     /// the crawl starts (incl. via robots.txt parsing) are picked up; callers that
     /// want to mutate it mid-crawl should use `dynamic_delay_handle()` to get an
@@ -1974,17 +1976,17 @@ impl Website {
         &self,
     ) -> (
         std::pin::Pin<Box<tokio::time::Interval>>,
-        Arc<AtomicU64>,
+        FetchPacer,
     ) {
         self.dynamic_delay
             .store(self.configuration.delay, Ordering::Relaxed);
         let interval = Box::pin(tokio::time::interval(Duration::from_millis(10)));
-        (interval, self.dynamic_delay.clone())
+        (interval, FetchPacer::new(self.dynamic_delay.clone()))
     }
 
     /// Public handle to the runtime-mutable per-request delay (in milliseconds).
     /// Cloning the returned `Arc` is cheap; mutating via `.store(ms, Ordering::Relaxed)`
-    /// changes the throttle for all in-flight workers on their next sleep.
+    /// changes the throttle of the running crawl from its next fetch.
     pub fn dynamic_delay_handle(&self) -> Arc<AtomicU64> {
         self.dynamic_delay.clone()
     }
@@ -3573,6 +3575,26 @@ impl Website {
         }
     }
 
+    /// Add the links of a finished page to the next ones to crawl. A page whose task
+    /// failed has none, the crawl goes on without it.
+    #[cfg(not(feature = "decentralized"))]
+    async fn collect_links(
+        &mut self,
+        links: &mut HashSet<CaseInsensitiveString>,
+        result: Result<(HashSet<CaseInsensitiveString>, Option<u64>), tokio::task::JoinError>,
+    ) {
+        match result {
+            Ok((page_links, Some(signature))) => {
+                if self.is_signature_allowed(signature).await {
+                    self.insert_signature(signature).await;
+                    self.links_visited.extend_links(links, page_links);
+                }
+            }
+            Ok((page_links, None)) => self.links_visited.extend_links(links, page_links),
+            Err(err) => log::warn!("page task failed: {err}"),
+        }
+    }
+
     /// Start to crawl website concurrently - used mainly for chrome instances to connect to default raw HTTP.
     #[cfg_attr(feature = "tracing", tracing::instrument(skip_all))]
     async fn crawl_concurrent_raw(&mut self, client: &Client, handle: &Option<Arc<AtomicI8>>) {
@@ -3593,7 +3615,7 @@ impl Website {
             let only_html = self.configuration.only_html && !full_resources;
             let mut q = self.channel_queue.as_ref().map(|q| q.0.subscribe());
 
-            let (mut interval, throttle) = self.setup_crawl();
+            let (mut interval, mut pacer) = self.setup_crawl();
 
             let mut links: HashSet<CaseInsensitiveString> = self.drain_extra_links().collect();
 
@@ -3625,13 +3647,11 @@ impl Website {
 
             // track budgeting one time.
             let mut exceeded_budget = false;
-            let concurrency = throttle.load(Ordering::Relaxed) == 0;
 
             self.dequeue(&mut q, &mut links, &mut exceeded_budget).await;
 
-            if !concurrency && !links.is_empty() {
-                tokio::time::sleep(Duration::from_millis(throttle.load(Ordering::Relaxed))).await;
-            }
+            // The first page was just fetched.
+            pacer.mark_fetch();
 
             let crawl_breaker = if self.configuration.crawl_timeout.is_some() {
                 Some(Instant::now())
@@ -3644,16 +3664,16 @@ impl Website {
                     tokio_stream::iter::<HashSet<CaseInsensitiveString>>(links.drain().collect());
 
                 loop {
-                    if !concurrency {
-                        tokio::time::sleep(Duration::from_millis(throttle.load(Ordering::Relaxed))).await;
-                    }
-
                     let semaphore =
                         get_semaphore(&semaphore, !self.configuration.shared_queue).await;
 
+                    let links_left = stream.size_hint().0 > 0;
+                    let can_fetch = semaphore.available_permits() > 0 && !crawl_duration_expired(&self.configuration.crawl_timeout, &crawl_breaker);
+                    let paced = pacer.is_ready();
+
                     tokio::select! {
                         biased;
-                        Some(link) = stream.next(), if semaphore.available_permits() > 0 && !crawl_duration_expired(&self.configuration.crawl_timeout, &crawl_breaker) => {
+                        Some(link) = stream.next(), if can_fetch && paced => {
                             if !self.handle_process(handle, &mut interval, async {
                                 emit_log_shutdown(link.inner());
                                 let permits = set.len();
@@ -3678,6 +3698,7 @@ impl Website {
                             self.insert_link(link.clone()).await;
 
                             if let Ok(permit) = semaphore.clone().acquire_owned().await {
+                                pacer.mark_fetch();
                                 let shared = shared.clone();
 
                                 spawn_set("page_fetch", &mut set, async move {
@@ -3786,28 +3807,18 @@ impl Website {
                             self.dequeue(&mut q, &mut links, &mut exceeded_budget).await;
                         },
                         Some(result) = set.join_next(), if !set.is_empty() => {
-                            if let Ok(res) = result {
-                                match res.1 {
-                                    Some(signature) => {
-                                        if self.is_signature_allowed(signature).await {
-                                            self.insert_signature(signature).await;
-                                            self.links_visited.extend_links(&mut links, res.0);
-                                        }
-                                    }
-                                    _ => {
-                                        self.links_visited.extend_links(&mut links, res.0);
-                                    }
-                                }
-                            } else {
-                                break;
-                            }
+                            self.collect_links(&mut links, result).await;
                         }
+                        // Finished pages are collected during the wait.
+                        _ = pacer.ready(), if can_fetch && !paced && links_left => {}
                         else => break,
                     }
 
                     self.dequeue(&mut q, &mut links, &mut exceeded_budget).await;
 
-                    if links.is_empty() && set.is_empty() || exceeded_budget {
+                    let done = links.is_empty() && set.is_empty() && stream.size_hint().0 == 0;
+
+                    if done || exceeded_budget {
                         // await for all tasks to complete.
                         if exceeded_budget {
                             while set.join_next().await.is_some() {}
@@ -3856,7 +3867,7 @@ impl Website {
                             b.dispose();
                         } else {
                             let semaphore: Arc<Semaphore> = self.setup_semaphore();
-                            let (mut interval, throttle) = self.setup_crawl();
+                            let (mut interval, mut pacer) = self.setup_crawl();
 
                             let mut q = self.channel_queue.as_ref().map(|q| q.0.subscribe());
 
@@ -3895,13 +3906,11 @@ impl Website {
                             let full_resources = self.configuration.full_resources;
                             let return_page_links = self.configuration.return_page_links;
                             let mut exceeded_budget = false;
-                            let concurrency = throttle.load(Ordering::Relaxed) == 0;
 
                             self.dequeue(&mut q, &mut links, &mut exceeded_budget).await;
 
-                            if !concurrency && !links.is_empty() {
-                                tokio::time::sleep(Duration::from_millis(throttle.load(Ordering::Relaxed))).await;
-                            }
+                            // The first page was just fetched.
+                            pacer.mark_fetch();
 
                             let crawl_breaker = if self.configuration.crawl_timeout.is_some() {
                                 Some(Instant::now())
@@ -3915,17 +3924,17 @@ impl Website {
                                 );
 
                                 loop {
-                                    if !concurrency {
-                                        tokio::time::sleep(Duration::from_millis(throttle.load(Ordering::Relaxed))).await;
-                                    }
-
                                     let semaphore =
                                         get_semaphore(&semaphore, !self.configuration.shared_queue)
                                             .await;
 
+                                    let links_left = stream.size_hint().0 > 0;
+                                    let can_fetch = semaphore.available_permits() > 0 && !crawl_duration_expired(&self.configuration.crawl_timeout, &crawl_breaker);
+                                    let paced = pacer.is_ready();
+
                                     tokio::select! {
                                         biased;
-                                        Some(link) = stream.next(), if semaphore.available_permits() > 0 && !crawl_duration_expired(&self.configuration.crawl_timeout, &crawl_breaker)  => {
+                                        Some(link) = stream.next(), if can_fetch && paced => {
                                             if !self
                                                 .handle_process(
                                                     handle,
@@ -3959,6 +3968,7 @@ impl Website {
                                             self.insert_link(link.clone()).await;
 
                                             if let Ok(permit) = semaphore.clone().acquire_owned().await {
+                                                pacer.mark_fetch();
                                                 let shared = shared.clone();
 
                                                 spawn_set("page_fetch", &mut set, async move {
@@ -4119,26 +4129,16 @@ impl Website {
                                             self.dequeue(&mut q, &mut links, &mut exceeded_budget).await;
                                         }
                                         Some(result) = set.join_next(), if !set.is_empty() => {
-                                            if let Ok(res) = result {
-                                                match res.1 {
-                                                    Some(signature) => {
-                                                        if self.is_signature_allowed(signature).await {
-                                                            self.insert_signature(signature).await;
-                                                            self.links_visited.extend_links(&mut links, res.0);
-                                                        }
-                                                    }
-                                                    _ => {
-                                                        self.links_visited.extend_links(&mut links, res.0);
-                                                    }
-                                                }
-                                            } else{
-                                                break
-                                            }
+                                            self.collect_links(&mut links, result).await;
                                         }
+                                        // Finished pages are collected during the wait.
+                                        _ = pacer.ready(), if can_fetch && !paced && links_left => {}
                                         else => break,
                                     };
 
-                                    if links.is_empty() && set.is_empty() || exceeded_budget {
+                                    let done = links.is_empty() && set.is_empty() && stream.size_hint().0 == 0;
+
+                                    if done || exceeded_budget {
                                         if exceeded_budget {
                                             while set.join_next().await.is_some() {}
                                         }
@@ -4216,7 +4216,7 @@ impl Website {
             let only_html = self.configuration.only_html && !full_resources;
             let mut q = self.channel_queue.as_ref().map(|q| q.0.subscribe());
 
-            let (mut interval, throttle) = self.setup_crawl();
+            let (mut interval, mut pacer) = self.setup_crawl();
 
             let mut links: HashSet<CaseInsensitiveString> = website.drain_extra_links().collect();
 
@@ -4246,15 +4246,13 @@ impl Website {
 
             // track budgeting one time.
             let mut exceeded_budget = false;
-            let concurrency = throttle.load(Ordering::Relaxed) == 0;
 
             website
                 .dequeue(&mut q, &mut links, &mut exceeded_budget)
                 .await;
 
-            if !concurrency && !links.is_empty() {
-                tokio::time::sleep(Duration::from_millis(throttle.load(Ordering::Relaxed))).await;
-            }
+            // The first page was just fetched.
+            pacer.mark_fetch();
 
             let crawl_breaker = if self.configuration.crawl_timeout.is_some() {
                 Some(Instant::now())
@@ -4267,16 +4265,16 @@ impl Website {
                     tokio_stream::iter::<HashSet<CaseInsensitiveString>>(links.drain().collect());
 
                 loop {
-                    if !concurrency {
-                        tokio::time::sleep(Duration::from_millis(throttle.load(Ordering::Relaxed))).await;
-                    }
-
                     let semaphore =
                         get_semaphore(&semaphore, !self.configuration.shared_queue).await;
 
+                    let links_left = stream.size_hint().0 > 0;
+                    let can_fetch = semaphore.available_permits() > 0 && !crawl_duration_expired(&self.configuration.crawl_timeout, &crawl_breaker);
+                    let paced = pacer.is_ready();
+
                     tokio::select! {
                         biased;
-                        Some(link) = stream.next(), if semaphore.available_permits() > 0 && !crawl_duration_expired(&self.configuration.crawl_timeout, &crawl_breaker)   => {
+                        Some(link) = stream.next(), if can_fetch && paced => {
                             if !self.handle_process(handle, &mut interval, async {
                                 emit_log_shutdown(link.inner());
                                 let permits = set.len();
@@ -4301,6 +4299,7 @@ impl Website {
                             website.insert_link(link.clone()).await;
 
                             if let Ok(permit) = semaphore.clone().acquire_owned().await {
+                                pacer.mark_fetch();
                                 let shared = shared.clone();
 
                                 spawn_set("page_fetch", &mut set, async move {
@@ -4409,22 +4408,10 @@ impl Website {
                             website.dequeue(&mut q, &mut links, &mut exceeded_budget).await;
                         },
                         Some(result) = set.join_next(), if !set.is_empty() => {
-                            if let Ok(res) = result {
-                                match res.1 {
-                                    Some(signature) => {
-                                        if website.is_signature_allowed(signature).await {
-                                            website.insert_signature(signature).await;
-                                            website.links_visited.extend_links(&mut links, res.0);
-                                        }
-                                    }
-                                    _ => {
-                                        website.links_visited.extend_links(&mut links, res.0);
-                                    }
-                                }
-                            } else {
-                                break;
-                            }
+                            website.collect_links(&mut links, result).await;
                         }
+                        // Finished pages are collected during the wait.
+                        _ = pacer.ready(), if can_fetch && !paced && links_left => {}
                         else => break,
                     }
 
@@ -4432,7 +4419,9 @@ impl Website {
                         .dequeue(&mut q, &mut links, &mut exceeded_budget)
                         .await;
 
-                    if links.is_empty() && set.is_empty() || exceeded_budget {
+                    let done = links.is_empty() && set.is_empty() && stream.size_hint().0 == 0;
+
+                    if done || exceeded_budget {
                         // await for all tasks to complete.
                         if exceeded_budget {
                             while set.join_next().await.is_some() {}
@@ -4511,7 +4500,7 @@ impl Website {
                             website
                         } else {
                             let semaphore: Arc<Semaphore> = self.setup_semaphore();
-                            let (mut interval, throttle) = self.setup_crawl();
+                            let (mut interval, mut pacer) = self.setup_crawl();
 
                             let mut q = self.channel_queue.as_ref().map(|q| q.0.subscribe());
 
@@ -4542,15 +4531,13 @@ impl Website {
                             let full_resources = self.configuration.full_resources;
                             let return_page_links = self.configuration.return_page_links;
                             let mut exceeded_budget = false;
-                            let concurrency = throttle.load(Ordering::Relaxed) == 0;
 
                             website
                                 .dequeue(&mut q, &mut links, &mut exceeded_budget)
                                 .await;
 
-                            if !concurrency && !links.is_empty() {
-                                tokio::time::sleep(Duration::from_millis(throttle.load(Ordering::Relaxed))).await;
-                            }
+                            // The first page was just fetched.
+                            pacer.mark_fetch();
 
                             let crawl_breaker = if self.configuration.crawl_timeout.is_some() {
                                 Some(Instant::now())
@@ -4564,17 +4551,17 @@ impl Website {
                                 );
 
                                 loop {
-                                    if !concurrency {
-                                        tokio::time::sleep(Duration::from_millis(throttle.load(Ordering::Relaxed))).await;
-                                    }
-
                                     let semaphore =
                                         get_semaphore(&semaphore, !self.configuration.shared_queue)
                                             .await;
 
+                                    let links_left = stream.size_hint().0 > 0;
+                                    let can_fetch = semaphore.available_permits() > 0 && !crawl_duration_expired(&self.configuration.crawl_timeout, &crawl_breaker);
+                                    let paced = pacer.is_ready();
+
                                     tokio::select! {
                                         biased;
-                                        Some(link) = stream.next(), if semaphore.available_permits() > 0 && !crawl_duration_expired(&self.configuration.crawl_timeout, &crawl_breaker)  => {
+                                        Some(link) = stream.next(), if can_fetch && paced => {
                                             if !self
                                                 .handle_process(
                                                     handle,
@@ -4608,6 +4595,7 @@ impl Website {
                                             website.insert_link(link.clone()).await;
 
                                             if let Ok(permit) = semaphore.clone().acquire_owned().await {
+                                                pacer.mark_fetch();
                                                 let shared = shared.clone();
 
                                                 spawn_set("page_fetch", &mut set, async move {
@@ -4769,26 +4757,16 @@ impl Website {
                                             website.dequeue(&mut q, &mut links, &mut exceeded_budget).await;
                                         }
                                         Some(result) = set.join_next(), if !set.is_empty() => {
-                                            if let Ok(res) = result {
-                                                match res.1 {
-                                                    Some(signature) => {
-                                                        if website.is_signature_allowed(signature).await {
-                                                            website.insert_signature(signature).await;
-                                                            website.links_visited.extend_links(&mut links, res.0);
-                                                        }
-                                                    }
-                                                    _ => {
-                                                        website.links_visited.extend_links(&mut links, res.0);
-                                                    }
-                                                }
-                                            } else{
-                                                break
-                                            }
+                                            website.collect_links(&mut links, result).await;
                                         }
+                                        // Finished pages are collected during the wait.
+                                        _ = pacer.ready(), if can_fetch && !paced && links_left => {}
                                         else => break,
                                     };
 
-                                    if links.is_empty() && set.is_empty() || exceeded_budget {
+                                    let done = links.is_empty() && set.is_empty() && stream.size_hint().0 == 0;
+
+                                    if done || exceeded_budget {
                                         if exceeded_budget {
                                             while set.join_next().await.is_some() {}
                                         }
@@ -5035,7 +5013,7 @@ impl Website {
 
             let mut links: HashSet<CaseInsensitiveString> = self.drain_extra_links().collect();
 
-            let (mut interval, throttle) = self.setup_crawl();
+            let (mut interval, mut pacer) = self.setup_crawl();
             let on_link_find_callback = self.on_link_find_callback;
             let on_should_crawl_callback = self.on_should_crawl_callback;
             let return_page_links = self.configuration.return_page_links;
@@ -5062,13 +5040,11 @@ impl Website {
 
             let add_external = self.configuration.external_domains_caseless.len() > 0;
             let mut exceeded_budget = false;
-            let concurrency = throttle.load(Ordering::Relaxed) == 0;
 
             self.dequeue(&mut q, &mut links, &mut exceeded_budget).await;
 
-            if !concurrency && !links.is_empty() {
-                tokio::time::sleep(Duration::from_millis(throttle.load(Ordering::Relaxed))).await;
-            }
+            // The first page was just fetched.
+            pacer.mark_fetch();
 
             let crawl_breaker = if self.configuration.crawl_timeout.is_some() {
                 Some(Instant::now())
@@ -5081,16 +5057,16 @@ impl Website {
                     tokio_stream::iter::<HashSet<CaseInsensitiveString>>(links.drain().collect());
 
                 loop {
-                    if !concurrency {
-                        tokio::time::sleep(Duration::from_millis(throttle.load(Ordering::Relaxed))).await;
-                    }
-
                     let semaphore =
                         get_semaphore(&semaphore, !self.configuration.shared_queue).await;
 
+                    let links_left = stream.size_hint().0 > 0;
+                    let can_fetch = semaphore.available_permits() > 0 && !crawl_duration_expired(&self.configuration.crawl_timeout, &crawl_breaker);
+                    let paced = pacer.is_ready();
+
                     tokio::select! {
                         biased;
-                        Some(link) = stream.next(), if semaphore.available_permits() > 0 && !crawl_duration_expired(&self.configuration.crawl_timeout, &crawl_breaker)  => {
+                        Some(link) = stream.next(), if can_fetch && paced => {
                             if !self
                                 .handle_process(
                                     handle,
@@ -5122,6 +5098,7 @@ impl Website {
                             self.insert_link(link.clone()).await;
 
                             if let Ok(permit) = semaphore.clone().acquire_owned().await {
+                                pacer.mark_fetch();
                                 let shared = shared.clone();
 
                                 spawn_set("page_fetch", &mut set, async move {
@@ -5239,26 +5216,16 @@ impl Website {
                             self.dequeue(&mut q, &mut links, &mut exceeded_budget).await;
                         }
                         Some(result) = set.join_next(), if !set.is_empty() => {
-                            if let Ok(res) = result {
-                                match res.1 {
-                                    Some(signature) => {
-                                        if self.is_signature_allowed(signature).await {
-                                            self.insert_signature(signature).await;
-                                            self.links_visited.extend_links(&mut links, res.0);
-                                        }
-                                    }
-                                    _ => {
-                                        self.links_visited.extend_links(&mut links, res.0);
-                                    }
-                                }
-                            } else{
-                                break
-                            }
+                            self.collect_links(&mut links, result).await;
                         }
+                        // Finished pages are collected during the wait.
+                        _ = pacer.ready(), if can_fetch && !paced && links_left => {}
                         else => break,
                     }
 
-                    if links.is_empty() && set.is_empty() || exceeded_budget {
+                    let done = links.is_empty() && set.is_empty() && stream.size_hint().0 == 0;
+
+                    if done || exceeded_budget {
                         if exceeded_budget {
                             while set.join_next().await.is_some() {}
                         }
@@ -7635,4 +7602,294 @@ async fn test_cache() {
         "{:?}",
         cached_duration
     );
+}
+
+/// The throttle delay is the time between two fetches, and nothing else, checked
+/// against a local server.
+#[cfg(all(test, not(feature = "decentralized")))]
+mod fetch_pacing_tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::sync::Mutex;
+
+    /// The paths a test server was asked for, in order.
+    type Requests = Arc<Mutex<Vec<String>>>;
+
+    /// One test at a time: on a busy machine the crawls of a process share one
+    /// semaphore (`get_semaphore`), and would take each other's turns.
+    static ONE_AT_A_TIME: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    /// When each fetch started, all tests together. Taken in the crawl and not on
+    /// the server, where the connection time blurs it.
+    static STARTS: Mutex<Vec<(String, Instant)>> = Mutex::new(Vec::new());
+
+    fn log_start(
+        link: CaseInsensitiveString,
+        html: Option<String>,
+    ) -> (CaseInsensitiveString, Option<String>) {
+        let start = (link.inner().to_string(), Instant::now());
+        STARTS.lock().unwrap().push(start);
+        (link, html)
+    }
+
+    /// When the fetches of this server's pages started, in order.
+    fn starts(url: &str) -> Vec<Instant> {
+        let starts = STARTS.lock().unwrap();
+        let ours = starts.iter().filter(|(link, _)| link.starts_with(url));
+        ours.map(|(_, at)| *at).collect()
+    }
+
+    /// Counting from `from`, the fetches came no faster than one per `delay`. A busy
+    /// machine can run a fetch task after its turn, never before.
+    fn check_pace(starts: &[Instant], from: Instant, delay: Duration, context: &str) {
+        for (turns, start) in starts.iter().enumerate() {
+            let spread = start.saturating_duration_since(from);
+            assert!(
+                spread + Duration::from_millis(5) >= delay * turns as u32,
+                "{context}: {turns} fetches in {spread:?}"
+            );
+        }
+    }
+
+    /// Serve `/`, which links to `pages` quick pages and `skipped` pages the
+    /// tests blacklist, on a free local port.
+    fn serve(pages: usize, skipped: usize) -> (String, Requests) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let requests: Requests = Default::default();
+        let log = requests.clone();
+
+        std::thread::spawn(move || {
+            // A connection the client gave up on is no reason to stop serving.
+            for mut stream in listener.incoming().flatten() {
+                let log = log.clone();
+
+                std::thread::spawn(move || {
+                    let mut request = Vec::new();
+                    let mut buffer = [0; 1024];
+
+                    while !request.windows(4).any(|end| end == b"\r\n\r\n") {
+                        match stream.read(&mut buffer) {
+                            Ok(read) if read > 0 => request.extend_from_slice(&buffer[..read]),
+                            _ => return,
+                        }
+                    }
+
+                    let request = String::from_utf8_lossy(&request).to_string();
+                    let path = request.split(' ').nth(1).unwrap_or_default().to_string();
+                    log.lock().unwrap().push(path.clone());
+
+                    if path != "/" {
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+
+                    let mut body = format!("<!DOCTYPE html><html><head><title>{path}</title></head><body><h1>Page {path}</h1><p>Some text of its own.</p>");
+                    if path == "/" {
+                        for i in 0..pages {
+                            body.push_str(&format!("<a href=\"/page/{i}\">Page {i}</a>"));
+                        }
+                        for i in 0..skipped {
+                            body.push_str(&format!("<a href=\"/skipped/{i}\">Skipped {i}</a>"));
+                        }
+                    }
+                    body.push_str("</body></html>");
+
+                    let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                });
+            }
+        });
+
+        (url, requests)
+    }
+
+    /// Which of the crawl loops to run.
+    #[derive(Debug, Clone, Copy)]
+    enum Mode {
+        Raw,
+        RawSend,
+        #[cfg(feature = "smart")]
+        Smart,
+    }
+
+    const MODES: &[Mode] = &[
+        Mode::Raw,
+        Mode::RawSend,
+        #[cfg(feature = "smart")]
+        Mode::Smart,
+    ];
+
+    async fn crawl(website: &mut Website, mode: Mode) {
+        match mode {
+            Mode::Raw => website.crawl_raw().await,
+            Mode::RawSend => {
+                website.configure_setup().await;
+                website.crawl_raw_send(None).await
+            }
+            #[cfg(feature = "smart")]
+            Mode::Smart => website.crawl_smart().await,
+        }
+    }
+
+    fn website(url: &str, delay: u64, concurrency: usize) -> Website {
+        let mut website = Website::new(url);
+        website
+            .with_delay(delay)
+            .with_concurrency_limit(Some(concurrency))
+            .with_blacklist_url(Some(Vec::from(["/skipped/".into()])));
+        website.configuration.with_ignore_sitemap(true);
+        website.on_link_find_callback = Some(log_start);
+        website
+    }
+
+    /// Every page was fetched once and no skipped link was.
+    fn check_pages(url: &str, requests: &Requests, pages: usize, context: &str) {
+        let mut fetched: Vec<String> = {
+            let starts = STARTS.lock().unwrap();
+            let ours = starts.iter().filter_map(|(link, _)| link.strip_prefix(url));
+            ours.filter(|path| !path.is_empty()).map(String::from).collect()
+        };
+        fetched.sort();
+        let mut expected: Vec<String> = (0..pages).map(|i| format!("page/{i}")).collect();
+        expected.sort();
+        let served = requests.lock().unwrap().len();
+        assert_eq!(fetched, expected, "{context}: pages fetched, {served} requests served");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn delay_is_paid_once_per_fetch() {
+        let _turn = ONE_AT_A_TIME.lock().await;
+        const PAGES: usize = 30;
+        const DELAY: Duration = Duration::from_millis(100);
+
+        for &mode in MODES {
+            let (url, requests) = serve(PAGES, 4 * PAGES);
+            crawl(&mut website(&url, DELAY.as_millis() as u64, 8), mode).await;
+            let starts = starts(&url);
+            let (first, last) = (starts[0], starts[PAGES]);
+            let (issued, drained) = (last - first, last.elapsed());
+            println!("{mode:?}: {PAGES} fetches in {issued:?}, the end {drained:?} later");
+
+            check_pages(&url, &requests, PAGES, &format!("{mode:?}"));
+            check_pace(&starts, first, DELAY, &format!("{mode:?}"));
+            // With room for a busy machine: a delay per skipped link makes it 5 times
+            // the least possible, a delay per page to collect adds as much at the end.
+            assert!(issued < DELAY * PAGES as u32 * 3, "{mode:?}: skipped links wait");
+            assert!(drained < DELAY * PAGES as u32 / 2, "{mode:?}: finished pages wait");
+        }
+    }
+
+    /// With one fetch at a time, the page is always collected while links wait.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn no_page_is_lost_one_at_a_time() {
+        let _turn = ONE_AT_A_TIME.lock().await;
+        for &mode in MODES {
+            for delay in [0, 10] {
+                let (url, requests) = serve(12, 5);
+                crawl(&mut website(&url, delay, 1), mode).await;
+                check_pages(&url, &requests, 12, &format!("{mode:?}, delay {delay}"));
+            }
+        }
+    }
+
+    /// A page whose task dies takes no other page down with it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn no_page_is_lost_to_a_failed_one() {
+        let _turn = ONE_AT_A_TIME.lock().await;
+        for &mode in MODES {
+            let (url, requests) = serve(12, 0);
+            let mut website = website(&url, 20, 8);
+            website.with_on_should_crawl_callback(Some(|page| {
+                assert!(!page.get_url().contains("/page/"), "expected by the test");
+                true
+            }));
+            crawl(&mut website, mode).await;
+            check_pages(&url, &requests, 12, &format!("{mode:?}"));
+        }
+    }
+
+    /// The crawler raises the delay while the crawl runs, from any start value.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_raised_delay_applies_at_once() {
+        let _turn = ONE_AT_A_TIME.lock().await;
+        const RAISED: Duration = Duration::from_millis(100);
+
+        for &mode in MODES {
+            for delay in [0, 30] {
+                let (url, requests) = serve(40, 0);
+                let mut website = website(&url, delay, 2);
+                let (handle, base) = (website.dynamic_delay_handle(), url.clone());
+                let raise = tokio::spawn(async move {
+                    while starts(&base).len() < 4 {
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                    }
+                    handle.store(RAISED.as_millis() as u64, Ordering::Relaxed);
+                    Instant::now()
+                });
+                crawl(&mut website, mode).await;
+                let raised = raise.await.unwrap();
+
+                let context = format!("{mode:?}, delay {delay}");
+                check_pages(&url, &requests, 40, &context);
+                // The tasks already running when it was raised have started by then.
+                let from = raised + RAISED;
+                let after: Vec<Instant> =
+                    starts(&url).into_iter().filter(|at| *at > from).collect();
+                assert!(after.len() > 5, "{context}: raised too late to tell");
+                check_pace(&after[2..], from, RAISED, &context);
+            }
+        }
+    }
+
+    /// Nothing starts while the crawl is held, and it all comes after.
+    #[cfg(feature = "control")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn no_page_is_lost_to_a_pause() {
+        let _turn = ONE_AT_A_TIME.lock().await;
+        for &mode in MODES {
+            let (url, requests) = serve(15, 5);
+            let mut website = website(&url, 20, 4);
+            let (id, base) = (website.target_id(), url.clone());
+            let hold = tokio::spawn(async move {
+                while starts(&base).len() < 5 {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+                crate::utils::pause(&id).await;
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                let held = starts(&base).len();
+                tokio::time::sleep(Duration::from_millis(400)).await;
+                let still = starts(&base).len();
+                crate::utils::resume(&id).await;
+                (held, still)
+            });
+            crawl(&mut website, mode).await;
+
+            let (held, still) = hold.await.unwrap();
+            assert_eq!(held, still, "{mode:?}: fetches while held");
+            assert!(held < 16, "{mode:?}: held too late to tell");
+            check_pages(&url, &requests, 15, &format!("{mode:?}"));
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn crawl_timeout_and_budget_still_end_the_crawl() {
+        let _turn = ONE_AT_A_TIME.lock().await;
+        for &mode in MODES {
+            // 20 seconds of fetches, cut after 0.4.
+            let (url, requests) = serve(400, 0);
+            let mut timed = website(&url, 50, 4);
+            timed.with_crawl_timeout(Some(Duration::from_millis(400)));
+            crawl(&mut timed, mode).await;
+            let elapsed = starts(&url)[0].elapsed();
+            assert!(elapsed < Duration::from_secs(10), "{mode:?}: {elapsed:?}");
+            let fetched = requests.lock().unwrap().len();
+            assert!((1..=10).contains(&fetched), "{mode:?}: {fetched} requests");
+
+            let (url, requests) = serve(200, 0);
+            let mut budgeted = website(&url, 10, 4);
+            budgeted.with_limit(10);
+            crawl(&mut budgeted, mode).await;
+            let fetched = requests.lock().unwrap().len();
+            assert!((9..=11).contains(&fetched), "{mode:?}: {fetched} requests");
+        }
+    }
 }

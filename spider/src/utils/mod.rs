@@ -7,6 +7,9 @@ pub mod css_selectors;
 #[cfg(feature = "balance")]
 /// CPU and Memory detection to balance limitations.
 pub mod detect_system;
+/// Spaces the fetches of a crawl by the throttle delay.
+#[cfg(not(feature = "decentralized"))]
+pub(crate) mod fetch_pacer;
 /// Utils to modify the HTTP header.
 pub mod header_utils;
 /// String interner.
